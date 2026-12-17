@@ -1,9 +1,11 @@
 defmodule EventTracker.Application do
   use Application
 
+  @impl true
   def start(_type, _args) do
+    EventTracker.DBInit.init!()
+
     children = [
-      EventTracker.DBInit,
       {Phoenix.PubSub, name: EventTracker.PubSub},
       EventTracker.Endpoint
     ]
@@ -11,64 +13,70 @@ defmodule EventTracker.Application do
     opts = [strategy: :one_for_one, name: EventTracker.Supervisor]
     Supervisor.start_link(children, opts)
   end
+
+  @impl true
+  def stop(_state) do
+    # Runs after Endpoint and PubSub have stopped, while Mnesia is still up
+    :mnesia.dump_log()
+    :ok
+  end
 end
 
 defmodule EventTracker.DBInit do
-  use GenServer
+  require Logger
 
-  def start_link(_), do: GenServer.start_link(__MODULE__, [], name: __MODULE__)
-
-  def init(_) do
-    IO.puts("Initializing Database...")
+  def init! do
     node = node()
+    dir = Application.fetch_env!(:mnesia, :dir) |> List.to_string()
+    File.mkdir_p!(dir)
 
-    # Attempt to start. If it fails with the specific bad_type error, we NUKE the schema.
-    try_create_db(node)
-  end
+    Logger.info("Initializing Mnesia on node #{inspect(node)} at #{dir}")
 
-  defp try_create_db(node) do
-    # 1. Stop Mnesia to ensure we can modify schema
-    :mnesia.stop()
-
-    # 2. Create Schema (Disk)
+    # 1. Create on-disk schema once (safe to re-run; ignores :already_exists)
     case :mnesia.create_schema([node]) do
-      :ok -> IO.puts("Created new schema.")
-      {:error, {_, {:already_exists, _}}} -> IO.puts("Schema found on disk.")
+      :ok ->
+        Logger.info("Created new Mnesia disk schema.")
+
+      {:error, {^node, {:already_exists, ^node}}} ->
+        Logger.info("Existing Mnesia schema found on disk.")
+
+      {:error, reason} ->
+        raise "Failed to create Mnesia schema on #{inspect(node)}: #{inspect(reason)}"
     end
 
-    # 3. Start
-    :mnesia.start()
+    # 2. Start Mnesia
+    :ok = :mnesia.start()
 
-    # 4. Create Table
+    # 3. Ensure :registrations table exists with disc_copies
     case :mnesia.create_table(:registrations, attributes: [:key, :count], disc_copies: [node]) do
       {:atomic, :ok} ->
-        IO.puts("Table created successfully.")
-        finish_startup()
+        Logger.info("Created :registrations table.")
 
-      {:aborted, {:already_exists, _}} ->
-        IO.puts("Table already exists.")
-        finish_startup()
+      {:aborted, {:already_exists, :registrations}} ->
+        Logger.info("Loaded existing :registrations table.")
 
-      {:aborted, {:bad_type, _, _, _}} ->
-        IO.puts("!!! CORRUPT SCHEMA DETECTED !!!")
-        IO.puts("The schema on disk is incompatible. Deleting and restarting...")
-
-        # NUCLEAR OPTION: Delete the schema and retry ONCE
-        :mnesia.stop()
-        :mnesia.delete_schema([node])
-
-        # Retry recursively (this will create a fresh schema now that the bad one is gone)
-        try_create_db(node)
+      {:aborted, {:bad_type, :registrations, :disc_copies, ^node}} ->
+        raise """
+        Mnesia refused disc_copies for node #{inspect(node)}.
+        This usually means the directory #{dir} has a schema created under a different RELEASE_NODE,
+        or Mnesia was started with a RAM-only schema. Refusing to delete data.
+        """
 
       other ->
-        raise "Fatal Mnesia Error: #{inspect(other)}"
+        raise "Fatal Mnesia table error: #{inspect(other)}"
     end
-  end
 
-  defp finish_startup do
-    :mnesia.wait_for_tables([:registrations], 15_000)
-    IO.puts("Database Ready.")
-    {:ok, nil}
+    # 4. Block until table is loaded from disk
+    case :mnesia.wait_for_tables([:registrations], 15_000) do
+      :ok ->
+        Logger.info("Mnesia ready.")
+
+      {:timeout, bad_tables} ->
+        raise "Timed out waiting for Mnesia tables: #{inspect(bad_tables)}"
+
+      {:error, reason} ->
+        raise "Mnesia wait_for_tables failed: #{inspect(reason)}"
+    end
   end
 end
 
