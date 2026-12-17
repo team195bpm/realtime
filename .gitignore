@@ -1,12 +1,13 @@
 .DS_Store
-_build/
-# Docker
-docker-compose.override.yml
-# Data
-mnesia_data/
-caddy_data/
-caddy_config/
+
 # Elixir
-_build/
-deps/
-.elixir_ls
+/_build/
+/deps/
+/erl_crash.dump
+/.elixir_ls/
+/.expert/
+/release.tar.gz
+
+# Local Mnesia data
+/mnesia_*_data/
+/mnesia_data/
