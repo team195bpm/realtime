@@ -1,0 +1,125 @@
+name: Deploy EventTracker Release
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-and-deploy:
+    # Adjust if Step 4 shows x86_64 or a different Ubuntu version
+    runs-on: ubuntu-24.04-arm
+    env:
+      MIX_ENV: prod
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Erlang and Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: '1.20.4'
+          otp-version: '29.1'
+
+      - name: Install Dependencies
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get --only prod
+
+      - name: Compile Code
+        run: mix compile
+
+      - name: Build Release
+        run: mix release --overwrite
+
+      - name: Compress Release Artifact
+        run: tar -czf release.tar.gz -C _build/prod/rel/event_tracker .
+
+      - name: Transfer Release to EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: "release.tar.gz"
+          target: "/home/ubuntu/"
+
+      - name: Stop, Unpack, Configure, and Start
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          APP_SECRET_KEY: ${{ secrets.SECRET_KEY_BASE }}
+          APP_HOST: ${{ secrets.PHX_HOST }}
+          APP_COOKIE: ${{ secrets.RELEASE_COOKIE }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USERNAME }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: APP_SECRET_KEY,APP_HOST,APP_COOKIE
+          script: |
+            set -e
+
+            # 1. Persistent Mnesia directory outside /home/ubuntu/app
+            sudo mkdir -p /var/lib/event_tracker/mnesia
+            sudo chown -R ubuntu:ubuntu /var/lib/event_tracker
+            chmod 750 /var/lib/event_tracker/mnesia
+
+            # 2. Stop running app cleanly BEFORE overwriting release files
+            if systemctl is-active --quiet event_tracker; then
+              sudo systemctl stop event_tracker
+            fi
+
+            # 3. Unpack new release
+            mkdir -p /home/ubuntu/app
+            rm -rf /home/ubuntu/app/*
+            tar -xzf /home/ubuntu/release.tar.gz -C /home/ubuntu/app/
+            rm -f /home/ubuntu/release.tar.gz
+
+            # 4. Write runtime environment file
+            #    NEVER change RELEASE_NODE after Mnesia schema is created
+            cat <<EOF > /home/ubuntu/app/.env
+            MIX_ENV=prod
+            PORT=4000
+            PHX_SERVER=true
+            PHX_HOST=${APP_HOST}
+            SECRET_KEY_BASE=${APP_SECRET_KEY}
+            MNESIA_DIR=/var/lib/event_tracker/mnesia
+            RELEASE_DISTRIBUTION=name
+            RELEASE_NODE=tracker@127.0.0.1
+            RELEASE_COOKIE=${APP_COOKIE}
+            EOF
+            chmod 600 /home/ubuntu/app/.env
+
+            # 5. Provision/update systemd service
+            sudo tee /etc/systemd/system/event_tracker.service > /dev/null <<EOF
+            [Unit]
+            Description=EventTracker Phoenix Application
+            After=network-online.target
+            Wants=network-online.target
+
+            [Service]
+            Type=simple
+            User=ubuntu
+            Group=ubuntu
+            WorkingDirectory=/home/ubuntu/app
+            EnvironmentFile=/home/ubuntu/app/.env
+            ExecStart=/home/ubuntu/app/bin/event_tracker start
+            ExecStop=/home/ubuntu/app/bin/event_tracker stop
+            TimeoutStopSec=30
+            LimitNOFILE=200000
+            Restart=on-failure
+            RestartSec=5
+            SyslogIdentifier=event_tracker
+
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+
+            sudo systemctl daemon-reload
+            sudo systemctl enable event_tracker.service
+
+            # 6. Start service and verify it stayed up
+            sudo systemctl start event_tracker.service
+            sleep 2
+            systemctl is-active --quiet event_tracker.service
