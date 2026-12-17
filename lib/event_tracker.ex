@@ -80,11 +80,12 @@ defmodule EventTracker.DBInit do
   end
 end
 
-# --- The rest of the file is standard ---
 defmodule EventTracker.DB do
   def get_all(event_id) do
+    eid = to_string(event_id)
+
     transaction = fn ->
-      match_head = {:registrations, {event_id, :"$1"}, :"$2"}
+      match_head = {:registrations, {eid, :"$1"}, :"$2"}
       :mnesia.select(:registrations, [{match_head, [], [{{:"$1", :"$2"}}]}])
     end
 
@@ -95,7 +96,7 @@ defmodule EventTracker.DB do
   end
 
   def increment(event_id, category_id) do
-    key = {event_id, category_id}
+    key = {to_string(event_id), to_string(category_id)}
 
     transaction = fn ->
       current =
@@ -113,7 +114,7 @@ defmodule EventTracker.DB do
   end
 
   def reset(event_id, category_id) do
-    key = {event_id, category_id}
+    key = {to_string(event_id), to_string(category_id)}
 
     transaction = fn ->
       :mnesia.write({:registrations, key, 0})
@@ -125,7 +126,7 @@ defmodule EventTracker.DB do
   end
 
   def set(event_id, category_id, count) do
-    key = {event_id, category_id}
+    key = {to_string(event_id), to_string(category_id)}
 
     transaction = fn ->
       :mnesia.write({:registrations, key, count})
@@ -183,19 +184,24 @@ defmodule EventTracker.RegistrationController do
 
   def create(conn, %{"event_id" => e, "category_id" => c}) do
     n = EventTracker.DB.increment(e, c)
-    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{category: c, count: n})
+    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{category: to_string(c), count: n})
     json(conn, %{status: "ok", count: n})
   end
 
   def reset(conn, %{"event_id" => e, "category_id" => c}) do
     EventTracker.DB.reset(e, c)
-    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{category: c, count: 0})
+    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{category: to_string(c), count: 0})
     json(conn, %{status: "ok", count: 0})
   end
 
   def set(conn, %{"event_id" => e, "category_id" => c, "count" => count}) do
     EventTracker.DB.set(e, c, count)
-    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{category: c, count: count})
+
+    EventTracker.Endpoint.broadcast!("event:#{e}", "update", %{
+      category: to_string(c),
+      count: count
+    })
+
     json(conn, %{status: "ok", count: count})
   end
 
